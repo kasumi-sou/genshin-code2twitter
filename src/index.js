@@ -64,6 +64,29 @@ function getCode() {
         tweetText += (`https://genshin.hoyoverse.com/ja/gift?code=${e.code}\n報酬: ${rewards}\n`);
       })
 
+    const map = {
+      ";" : ", ",
+      "and" : ",",
+      "*" : " x",
+      "mora" : "モラ",
+      "primogems" : "原石",
+      "primogem" : "原石",
+      "hero's wit" : "大英雄の経験",
+      "adventurer's experience" : "冒険家の経験",
+      "mystic enhancement ore" : "仕上げ用魔鉱",
+      "fine enhancement ore" : "仕上げ用良鉱",
+      "geode of replication" : "再現群晶"
+    }
+
+    const regex = new RegExp(
+      Object.keys(map)
+        .map(s => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+        .join("|"),
+      "gi"
+    );
+
+    tweetText = tweetText.replace(regex, (e) => map[e.toLowerCase()]);
+
     console.log(tweetText);
 
     const sortedRecievedCodeIdsArr = recievedCodeIdsArr.toSorted((a, b) => a - b);
