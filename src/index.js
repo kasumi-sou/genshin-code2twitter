@@ -1,16 +1,17 @@
 // エンドポイント
-const X_TWEETS = "https://api.x.com/2/tweets";
+const ScriptProperties = PropertiesService.getScriptProperties();
 const GENSHIN_CODE = "https://hoyo-codes.seria.moe/codes?game=genshin";
 
 
 function getCode() {
-  const responseCode = UrlFetchApp.fetch(GENSHIN_CODE).getResponseCode();
-  const contentText = UrlFetchApp.fetch(GENSHIN_CODE).getContentText();
+  const response = UrlFetchApp.fetch(GENSHIN_CODE);
+  const responseCode = response.getResponseCode();
+  const contentText = response.getContentText();
   console.log(responseCode);
   const recievedCodesObj = JSON.parse(contentText);
   console.log(recievedCodesObj);
 
-  if (responseCode <= 199 && responseCode >= 300) {
+  if (responseCode < 200 || responseCode >= 300) {
     return console.error(`error ${responseCode}`);
   }
 
@@ -26,7 +27,7 @@ function getCode() {
   // console.log(recievedCodeIds.toString())
 
   if (!cachedIds || cachedIds !== recievedCodeIdsArr.toString()) {
-    const cachedIdsArr = cachedIds.split(",").map(Number);
+    const cachedIdsArr = cachedIds ? cachedIds.split(",").map(Number) : [];
     console.log(cachedIdsArr); // キャッシュ済のコード
     console.log(recievedCodeIdsArr); // 受信したコード
 
@@ -36,16 +37,10 @@ function getCode() {
     const diff = recievedCodeIdsArr.filter(e => !setCachedIdsArr.has(e));
     console.log(diff);
 
-    if (!diff) {
-      return;
-    }
-
-    // コードが減っていた場合は中断,新idを記録
-    if (cachedIdsArr.length > recievedCodeIdsArr.length) {
+    if (diff.length === 0) {
       ScriptProperties.setProperty("ids", recievedCodeIdsArr.toString());
       return;
     }
-    
 
     let newCodesArr = []; // 差分すなわち新規のコード
 
@@ -99,124 +94,176 @@ function getCode() {
   }
 }
 
-// ツイート投稿
+// 設定手順:
+// 1. IFTTT_WEBHOOK_URLを設定し、setupTweetRetryを一度実行する。
+// 2. GASを「自分として実行・全員がアクセス可」のWebアプリとしてデプロイする。
+// 3. 別アプレット: X「New tweet by you」→ Webhooks「Make a web request」。
+//    URL: <GASの/exec URL>?token=<IFTTT_CALLBACK_TOKENプロパティの値>
+//    Method: POST / Content Type: text/plain / Body: Textのingredientのみ。
+// 4. 投稿用アプレットは従来どおり本文をValue1にする。doTweetを定期実行する。
+// コード更新時はWebアプリのデプロイも新バージョンに更新する。
+const PENDING_TWEET_KEY = "pendingTweet";
+const TWEET_RETRY_WAIT_MS = 15 * 60 * 1000;
+const TWEET_MAX_ATTEMPTS = 4; // 初回1回 + 再送3回
+
+function withTweetLock_(action) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    return action();
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function readPendingTweet_() {
+  const raw = ScriptProperties.getProperty(PENDING_TWEET_KEY);
+  return raw ? JSON.parse(raw) : null;
+}
+
+function savePendingTweet_(pending) {
+  const json = JSON.stringify(pending);
+  // Script Propertiesの1値あたりの上限に達する前に停止する。
+  if (Utilities.newBlob(json).getBytes().length > 8500) {
+    throw new Error("投稿待ちデータが大きすぎます。本文を分割してください。");
+  }
+  ScriptProperties.setProperty(PENDING_TWEET_KEY, json);
+}
+
+function tweetWebhookUrl_() {
+  const url = ScriptProperties.getProperty("IFTTT_WEBHOOK_URL");
+  if (!url || !url.trim()) {
+    throw new Error("IFTTT_WEBHOOK_URLを設定してください。");
+  }
+  if (!ScriptProperties.getProperty("IFTTT_CALLBACK_TOKEN")) {
+    throw new Error("先にsetupTweetRetryを実行し、投稿確認用アプレットを設定してください。");
+  }
+  return url.trim();
+}
+
+// 確認待ちは1件ずつ処理。確認が終わるまで次の投稿は作らない。
 function doTweet() {
-  authorizationSetting();
-  const service = getService();
+  return withTweetLock_(() => {
+    const existing = readPendingTweet_();
+    if (existing) {
+      return sendPendingTweet_(existing);
+    }
+    const webhookUrl = tweetWebhookUrl_();
+    const info = getCode();
+    if (!info) return console.log("There was no new code.");
 
-  const infoArr = getCode()
+    const id = Utilities.getUuid().replace(/-/g, "");
+    const pending = {
+      id,
+      text: info[0] + `\n#gc_${id}`,
+      ids: info[1].toString(),
+      attempts: 0,
+      nextAttemptAt: 0,
+      status: "pending",
+      createdAt: Date.now(),
+    };
+    // 送信前に永続化し、通信失敗や実行中断でも本文を失わない。
+    savePendingTweet_(pending);
+    sendPendingTweet_(pending, webhookUrl);
+  });
+}
 
-  if (!infoArr) {
-    return console.log("There was no new code.")
-  };  
+function sendPendingTweet_(pending, webhookUrl) {
+  if (pending.status === "manual_review") {
+    return console.warn("投稿未確認のため停止中。getTweetRetryStatusで確認してください。");
+  }
+  if (Date.now() < pending.nextAttemptAt) return;
+  if (pending.attempts >= TWEET_MAX_ATTEMPTS) {
+    pending.status = "manual_review";
+    savePendingTweet_(pending);
+    return console.error("再送上限に達しました。IFTTT ActivityとXを確認してください。");
+  }
+  const url = webhookUrl || tweetWebhookUrl_();
+  pending.attempts += 1;
+  pending.status = "awaiting_confirmation";
+  pending.nextAttemptAt = Date.now() + TWEET_RETRY_WAIT_MS;
+  savePendingTweet_(pending);
+  // エラー時もidsは更新しない。次の定期実行で再送する。
+  postToIFTTT_(url, pending.text);
+}
 
-  const textContent = infoArr[0];
-  const sortedRecievedCodeIdsArr = infoArr[1];
+// setupTweetRetryが5分間隔で実行する。新着コード取得はdoTweetが担当する。
+function retryPendingTweets() {
+  return withTweetLock_(() => {
+    const pending = readPendingTweet_();
+    if (pending) sendPendingTweet_(pending);
+  });
+}
 
-  // console.log(textContent);
-  // console.log(sortedRecievedCodeIdsArr);
-  
-  const res = UrlFetchApp.fetch(X_TWEETS, {
-    method: "POST",
-    headers: {
-      Authorization: "Bearer " + service.getAccessToken(),
-      "Content-Type": "application/json",
-    },
-    payload: JSON.stringify({
-      text: textContent,
-    }),
+// 同じアカウントで繰り返し実行してもトークンとトリガーを重複作成しない。
+function setupTweetRetry() {
+  return withTweetLock_(() => {
+    if (!ScriptProperties.getProperty("IFTTT_CALLBACK_TOKEN")) {
+      ScriptProperties.setProperty("IFTTT_CALLBACK_TOKEN", Utilities.getUuid().replace(/-/g, ""));
+    }
+    const exists = ScriptApp.getProjectTriggers().some(t => t.getHandlerFunction() === "retryPendingTweets");
+    if (!exists) {
+      ScriptApp.newTrigger("retryPendingTweets").timeBased().everyMinutes(5).create();
+    }
+    console.log("再送監視を設定しました。IFTTT_CALLBACK_TOKENを使って確認用アプレットを設定してください。");
+  });
+}
+
+// 投稿確認アプレットから本文をtext/plainで受信する（JSONのエスケープ不要）。
+function doPost(e) {
+  const token = ScriptProperties.getProperty("IFTTT_CALLBACK_TOKEN");
+  if (!token || !e || !e.parameter || e.parameter.token !== token) {
+    return ContentService.createTextOutput("unauthorized");
+  }
+  const text = e.postData ? e.postData.contents : "";
+  const markers = String(text || "").match(/#gc_[a-f0-9]{32}\b/g) || [];
+  return withTweetLock_(() => {
+    const pending = readPendingTweet_();
+    if (!pending || !markers.includes(`#gc_${pending.id}`)) {
+      return ContentService.createTextOutput("ignored");
+    }
+    // 上限停止後の遅延通知も受理する。重複通知は次回ignoredになる。
+    ScriptProperties.setProperty("ids", pending.ids);
+    ScriptProperties.deleteProperty(PENDING_TWEET_KEY);
+    console.log(`投稿確認完了: ${pending.id}`);
+    return ContentService.createTextOutput("confirmed");
+  });
+}
+
+function getTweetRetryStatus() {
+  return withTweetLock_(() => {
+    const pending = readPendingTweet_();
+    console.log(pending ? JSON.stringify(pending) : "確認待ちの投稿はありません。");
+    return pending;
+  });
+}
+
+// Xに投稿が存在しないことを手動確認した後だけ実行する。
+// 保存本文と識別子を保持して、再送枠（最大4回）を再開する。
+function resumePendingTweet() {
+  return withTweetLock_(() => {
+    const pending = readPendingTweet_();
+    if (!pending) return;
+    pending.attempts = 0;
+    pending.nextAttemptAt = 0;
+    pending.status = "pending";
+    savePendingTweet_(pending);
+    sendPendingTweet_(pending);
+  });
+}
+
+// bestdori-trackingのpostToIFTTT_と同じ形式で本文を送信する。
+function postToIFTTT_(webhookUrl, tweetText) {
+  const res = UrlFetchApp.fetch(webhookUrl, {
+    method: "post",
+    contentType: "application/json",
+    payload: JSON.stringify({ value1: tweetText, value2: "", value3: "" }),
     muteHttpExceptions: true,
   });
 
   const code = res.getResponseCode();
-  const body = res.getContentText();
-  if (code !== 200 && code !== 201) {
-    throw new Error(`Tweet failed: ${code}\n${body}`);
+  if (code < 200 || code >= 300) {
+    throw new Error(`IFTTT Webhooksの呼び出しに失敗しました (${code})`);
   }
-  Logger.log("OK: " + body);
-  ScriptProperties.setProperty("ids", sortedRecievedCodeIdsArr.toString());
-}
-
-// OAuth2 設定
-const CLIENT_ID = PropertiesService.getScriptProperties().getProperty("X_CLIENT_ID");
-const CLIENT_SECRET = PropertiesService.getScriptProperties().getProperty("X_CLIENT_SECRET");
-
-function getService() {
-  pkceChallengeVerifier();
-  const userProps = PropertiesService.getUserProperties();
-  const scriptProps = PropertiesService.getScriptProperties();
-  return OAuth2.createService("twitter")
-    .setAuthorizationBaseUrl("https://twitter.com/i/oauth2/authorize")
-    .setTokenUrl("https://api.twitter.com/2/oauth2/token?code_verifier=" + userProps.getProperty("code_verifier"))
-    .setClientId(CLIENT_ID)
-    .setClientSecret(CLIENT_SECRET)
-    .setCallbackFunction("authCallback")
-    .setPropertyStore(userProps)
-    .setScope("users.read tweet.read tweet.write media.write offline.access")
-    .setParam("response_type", "code")
-    .setParam("code_challenge_method", "S256")
-    .setParam("code_challenge", userProps.getProperty("code_challenge"))
-    .setTokenHeaders({
-      "Authorization": "Basic " + Utilities.base64Encode(CLIENT_ID + ":" + CLIENT_SECRET),
-      "Content-Type": "application/x-www-form-urlencoded",
-    });
-}
-
-function authCallback(request) {
-  const service = getService();
-  const authorized = service.handleCallback(request);
-  if (authorized) {
-    return HtmlService.createHtmlOutput("Success!");
-  }
-  else {
-    return HtmlService.createHtmlOutput("Denied.");
-  }
-}
-
-function pkceChallengeVerifier() {
-  const userProps = PropertiesService.getUserProperties();
-  if (!userProps.getProperty("code_verifier")) {
-    let verifier = "";
-    const possible = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
-
-    for (let i = 0; i < 128; i++) {
-      verifier += possible.charAt(Math.floor(Math.random() * possible.length));
-    }
-
-    const sha256Hash = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, verifier);
-
-    const challenge = Utilities.base64Encode(sha256Hash)
-      .replace(/\+/g, "-")
-      .replace(/\//g, "_")
-      .replace(/=+$/, "");
-    userProps.setProperty("code_verifier", verifier);
-    userProps.setProperty("code_challenge", challenge);
-  }
-}
-
-function logRedirectUri() {
-  const service = getService();
-  Logger.log(service.getRedirectUri());
-}
-
-function authorizationSetting() {
-  const service = getService();
-  if (service.hasAccess()) {
-    Logger.log("Already authorized");
-  }
-  else {
-    const authorizationUrl = service.getAuthorizationUrl();
-    Logger.log("Open the following URL and re-run the script: %s", authorizationUrl);
-  }
-}
-
-// 認証情報リセット
-function resetAuthAll() {
-  const service = getService();
-  service.reset();
-
-  const up = PropertiesService.getUserProperties();
-  up.deleteProperty("code_verifier");
-  up.deleteProperty("code_challenge");
-  Logger.log("Reset done.");
+  Logger.log(`IFTTT Webhooksがリクエストを受け付けました (HTTP ${code})。`);
 }
