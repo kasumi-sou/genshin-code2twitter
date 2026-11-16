@@ -161,25 +161,32 @@ function doTweet() {
 
     let tweetText = `${info[0]}\n${marker}`;
 
-    // 140文字を超えた場合はコードのみ
-    if ([...tweetText].length > 140) {
-      tweetText = `本文が140文字を超えているため、コードのみツイート。\n${info[2].join("\n")}\n${marker}`;
+    // X換算で280文字を超えた場合はコードのみ
+    if (countXChars_(tweetText) > X_POST_LIMIT) {
+      tweetText = `${info[2].join("\n")}\n${marker}`;
     }
 
-// コードのみでも140文字を超える場合は投稿しない
-if ([...tweetText].length > 140) {
-  tweetText = `ギフトコードのみでも140文字を超えているため、以下のサイトから交換してください。\nhttps://hoyo-codes.seria.moe/`;
-}
+    // コードのみでも280文字を超えた場合
+    if (countXChars_(tweetText) > X_POST_LIMIT) {
+      throw new Error(
+        `投稿文字数が上限を超えています: ${countXChars_(tweetText)}文字`
+      );
+    }
 
-const pending = {
-  id,
-  text: tweetText,
-  ids: info[1].toString(),
-  attempts: 0,
-  nextAttemptAt: 0,
-  status: "pending",
-  createdAt: Date.now(),
-};
+    console.log(
+      `X換算文字数: ${countXChars_(tweetText)}/${X_POST_LIMIT}`
+    );
+
+
+    const pending = {
+      id,
+      text: tweetText,
+      ids: info[1].toString(),
+      attempts: 0,
+      nextAttemptAt: 0,
+      status: "pending",
+      createdAt: Date.now(),
+    };
     // 送信前に永続化し、通信失敗や実行中断でも本文を失わない。
     savePendingTweet_(pending);
     sendPendingTweet_(pending, webhookUrl);
@@ -285,3 +292,62 @@ function postToIFTTT_(webhookUrl, tweetText) {
   }
   Logger.log(`IFTTT Webhooksがリクエストを受け付けました (HTTP ${code})。`);
 }
+
+function clearPendingTweet() {
+  return withTweetLock_(() => {
+    const pending = readPendingTweet_();
+
+    if (!pending) {
+      console.log("投稿待ちデータはありません。");
+      return;
+    }
+
+    // 投稿待ちだけ削除。idsは更新しない。
+    ScriptProperties.deleteProperty(PENDING_TWEET_KEY);
+
+    console.log("古い投稿待ちデータを削除しました。");
+  });
+}
+
+
+// twitterの最大文字数
+const X_POST_LIMIT = 280;
+
+// Xの文字数計算（通常文字・日本語・URL）
+function countXChars_(text) {
+  const countPlain = str => {
+    let length = 0;
+
+    for (const char of str) {
+      const cp = char.codePointAt(0);
+
+      // Xで1文字として数えるUnicode範囲
+      const single =
+        cp <= 0x10FF ||
+        (cp >= 0x2000 && cp <= 0x200D) ||
+        (cp >= 0x2010 && cp <= 0x201F) ||
+        (cp >= 0x2032 && cp <= 0x2037);
+
+      length += single ? 1 : 2;
+    }
+
+    return length;
+  };
+
+  // URLは長さに関係なく23文字
+  const urlRegex = /https?:\/\/[^\s]+/gi;
+  let total = 0;
+  let lastIndex = 0;
+  let match;
+
+  while ((match = urlRegex.exec(text)) !== null) {
+    total += countPlain(text.slice(lastIndex, match.index));
+    total += 23;
+    lastIndex = urlRegex.lastIndex;
+  }
+
+  total += countPlain(text.slice(lastIndex));
+
+  return total;
+}
+
