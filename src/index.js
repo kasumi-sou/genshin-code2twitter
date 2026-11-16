@@ -88,7 +88,11 @@ function getCode() {
 
     // ScriptProperties.setProperty("ids", sortedRecievedCodeIdsArr.toString());
 
-    return ([tweetText, sortedRecievedCodeIdsArr]);
+    return [
+      tweetText,
+      sortedRecievedCodeIdsArr,
+      newCodesArr.map(e => e.code)
+    ];
   }else {
     return;
   }
@@ -153,15 +157,29 @@ function doTweet() {
     if (!info) return console.log("There was no new code.");
 
     const id = Utilities.getUuid().replace(/-/g, "");
-    const pending = {
-      id,
-      text: info[0] + `\n#gc_${id}`,
-      ids: info[1].toString(),
-      attempts: 0,
-      nextAttemptAt: 0,
-      status: "pending",
-      createdAt: Date.now(),
-    };
+    const marker = `#gc_${id}`;
+
+    let tweetText = `${info[0]}\n${marker}`;
+
+    // 140文字を超えた場合はコードのみ
+    if ([...tweetText].length > 140) {
+      tweetText = `本文が140文字を超えているため、コードのみツイート。\n${info[2].join("\n")}\n${marker}`;
+    }
+
+// コードのみでも140文字を超える場合は投稿しない
+if ([...tweetText].length > 140) {
+  tweetText = `ギフトコードのみでも140文字を超えているため、以下のサイトから交換してください。\nhttps://hoyo-codes.seria.moe/`;
+}
+
+const pending = {
+  id,
+  text: tweetText,
+  ids: info[1].toString(),
+  attempts: 0,
+  nextAttemptAt: 0,
+  status: "pending",
+  createdAt: Date.now(),
+};
     // 送信前に永続化し、通信失敗や実行中断でも本文を失わない。
     savePendingTweet_(pending);
     sendPendingTweet_(pending, webhookUrl);
